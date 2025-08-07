@@ -1,384 +1,371 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/gmail/v1.dart' as gmail;
 import 'package:http/http.dart' as http;
 import '../../models/mcp_models.dart';
-import '../oauth_service.dart';
 
 class EmbeddedGmailMcpServer {
+  // Don't initialize GoogleSignIn statically to avoid auto-launch
+  GoogleSignIn? _googleSignIn;
   gmail.GmailApi? _gmailApi;
-  GmailTokens? _tokens;
-  
-  List<McpTool> getAvailableTools() {
-    return [
-      McpTool(
-        name: 'list_messages',
-        description: 'List Gmail messages with optional filters',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'query': {'type': 'string', 'description': 'Search query'},
-            'maxResults': {'type': 'integer', 'description': 'Maximum number of results', 'default': 10},
-            'labelIds': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Label IDs to filter by'}
-          }
-        }
-      ),
-      McpTool(
-        name: 'get_message',
-        description: 'Get a specific Gmail message by ID',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'messageId': {'type': 'string', 'description': 'Message ID', 'required': true}
-          },
-          'required': ['messageId']
-        }
-      ),
-      McpTool(
-        name: 'send_message',
-        description: 'Send a Gmail message',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'to': {'type': 'string', 'description': 'Recipient email address', 'required': true},
-            'subject': {'type': 'string', 'description': 'Email subject', 'required': true},
-            'body': {'type': 'string', 'description': 'Email body', 'required': true},
-            'cc': {'type': 'string', 'description': 'CC recipients'},
-            'bcc': {'type': 'string', 'description': 'BCC recipients'}
-          },
-          'required': ['to', 'subject', 'body']
-        }
-      ),
-      McpTool(
-        name: 'search_messages',
-        description: 'Search Gmail messages with advanced queries',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'query': {'type': 'string', 'description': 'Gmail search query', 'required': true},
-            'maxResults': {'type': 'integer', 'description': 'Maximum results', 'default': 10}
-          },
-          'required': ['query']
-        }
-      ),
-      McpTool(
-        name: 'get_unread_count',
-        description: 'Get count of unread messages',
-        inputSchema: {
-          'type': 'object',
-          'properties': {}
-        }
-      ),
-      McpTool(
-        name: 'mark_as_read',
-        description: 'Mark messages as read',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'messageIds': {'type': 'array', 'items': {'type': 'string'}, 'required': true}
-          },
-          'required': ['messageIds']
-        }
-      ),
-      McpTool(
-        name: 'get_labels',
-        description: 'Get all Gmail labels',
-        inputSchema: {
-          'type': 'object',
-          'properties': {}
-        }
-      ),
-      McpTool(
-        name: 'get_profile',
-        description: 'Get Gmail profile information',
-        inputSchema: {
-          'type': 'object',
-          'properties': {}
-        }
-      )
-    ];
-  }
+  String _userEmail = '';
+  String _userName = '';
+  bool _isAuthenticated = false;
 
-  Future<Map<String, dynamic>> executeTool(String toolName, Map<String, dynamic> arguments) async {
-    if (_gmailApi == null || _tokens == null) {
-      throw Exception('Gmail not authenticated. Please authenticate first.');
-    }
+  bool get isAuthenticated => _isAuthenticated;
+  String get userEmail => _userEmail;
+  String get userName => _userName;
 
+  Future<void> authenticate() async {
     try {
-      switch (toolName) {
-        case 'list_messages':
-          return await _listMessages(arguments);
-        case 'get_message':
-          return await _getMessage(arguments);
-        case 'send_message':
-          return await _sendMessage(arguments);
-        case 'search_messages':
-          return await _searchMessages(arguments);
-        case 'get_unread_count':
-          return await _getUnreadCount(arguments);
-        case 'mark_as_read':
-          return await _markAsRead(arguments);
-        case 'get_labels':
-          return await _getLabels(arguments);
-        case 'get_profile':
-          return await _getProfile(arguments);
-        default:
-          throw Exception('Unknown tool: $toolName');
+      // Get Google OAuth credentials from environment
+      final googleClientId = kIsWeb 
+          ? dotenv.env['GOOGLE_WEB_CLIENT_ID'] 
+          : dotenv.env['GOOGLE_CLIENT_ID'];
+      
+      if (googleClientId == null || googleClientId.isEmpty) {
+        throw Exception('Google OAuth credentials not configured. Please set GOOGLE_CLIENT_ID and GOOGLE_WEB_CLIENT_ID in your .env file.');
       }
-    } catch (e) {
-      debugPrint('Gmail API error: $e');
-      rethrow;
-    }
-  }
 
-  Future<Map<String, dynamic>> _listMessages(Map<String, dynamic> args) async {
-    final maxResults = args['maxResults'] ?? 10;
-    final query = args['query'] as String?;
-    final labelIds = args['labelIds'] as List<String>?;
-
-    final response = await _gmailApi!.users.messages.list('me', 
-      maxResults: maxResults,
-      q: query,
-      labelIds: labelIds,
-    );
-
-    final messages = response.messages ?? [];
-    final detailedMessages = <Map<String, dynamic>>[];
-
-    // Get detailed info for each message (limited to avoid API quota issues)
-    for (final message in messages.take(maxResults)) {
-      try {
-        final messageDetail = await _getMessage({'messageId': message.id!});
-        detailedMessages.add(messageDetail);
-      } catch (e) {
-        debugPrint('Error getting message ${message.id}: $e');
-        continue;
-      }
-    }
-
-    return {
-      'messages': detailedMessages,
-      'resultSizeEstimate': response.resultSizeEstimate ?? 0,
-      'nextPageToken': response.nextPageToken
-    };
-  }
-
-  Future<Map<String, dynamic>> _getMessage(Map<String, dynamic> args) async {
-    final messageId = args['messageId'] as String;
-    
-    final message = await _gmailApi!.users.messages.get('me', messageId);
-
-    String getHeaderValue(String name) {
-      final headers = message.payload?.headers ?? [];
-      final header = headers.firstWhere(
-        (h) => h.name?.toLowerCase() == name.toLowerCase(),
-        orElse: () => gmail.MessagePartHeader()..value = ''
+      // Initialize GoogleSignIn only when user explicitly wants to authenticate
+      _googleSignIn = GoogleSignIn(
+        clientId: kIsWeb ? googleClientId : null, // For web, specify clientId
+        scopes: [
+          'https://www.googleapis.com/auth/gmail.readonly',
+          'https://www.googleapis.com/auth/gmail.modify',
+        ],
+        // Force account picker to avoid storage relay issues
+        forceCodeForRefreshToken: true,
       );
-      return header.value ?? '';
-    }
 
-    String extractBody(gmail.MessagePart? payload) {
-      if (payload?.body?.data != null) {
-        try {
-          final decoded = base64Decode(payload!.body!.data!.replaceAll('-', '+').replaceAll('_', '/'));
-          return utf8.decode(decoded);
-        } catch (e) {
-          debugPrint('Error decoding message body: $e');
-          return '';
-        }
-      }
+      // Always sign out first to ensure fresh authentication
+      await _googleSignIn!.signOut();
       
-      if (payload?.parts != null) {
-        for (final part in payload!.parts!) {
-          if (part.mimeType == 'text/plain' && part.body?.data != null) {
-            try {
-              final decoded = base64Decode(part.body!.data!.replaceAll('-', '+').replaceAll('_', '/'));
-              return utf8.decode(decoded);
-            } catch (e) {
-              continue;
-            }
-          }
-        }
-        for (final part in payload.parts!) {
-          if (part.mimeType == 'text/html' && part.body?.data != null) {
-            try {
-              final decoded = base64Decode(part.body!.data!.replaceAll('-', '+').replaceAll('_', '/'));
-              return utf8.decode(decoded);
-            } catch (e) {
-              continue;
-            }
-          }
-        }
-      }
+      // Force user to pick account explicitly
+      final account = await _googleSignIn!.signIn();
       
-      return message.snippet ?? '';
-    }
-
-    return {
-      'id': message.id,
-      'threadId': message.threadId,
-      'snippet': message.snippet,
-      'from': getHeaderValue('From'),
-      'to': getHeaderValue('To'),
-      'subject': getHeaderValue('Subject'),
-      'date': getHeaderValue('Date'),
-      'body': extractBody(message.payload),
-      'labels': message.labelIds ?? [],
-      'sizeEstimate': message.sizeEstimate
-    };
-  }
-
-  Future<Map<String, dynamic>> _sendMessage(Map<String, dynamic> args) async {
-    final to = args['to'] as String;
-    final subject = args['subject'] as String;
-    final body = args['body'] as String;
-    final cc = args['cc'] as String?;
-    final bcc = args['bcc'] as String?;
-
-    final message = StringBuffer();
-    message.writeln('To: $to');
-    if (cc != null && cc.isNotEmpty) message.writeln('Cc: $cc');
-    if (bcc != null && bcc.isNotEmpty) message.writeln('Bcc: $bcc');
-    message.writeln('Subject: $subject');
-    message.writeln('Content-Type: text/plain; charset=utf-8');
-    message.writeln();
-    message.write(body);
-
-    final encodedMessage = base64UrlEncode(utf8.encode(message.toString()));
-
-    final gmailMessage = gmail.Message();
-    gmailMessage.raw = encodedMessage;
-
-    final sentMessage = await _gmailApi!.users.messages.send(gmailMessage, 'me');
-    
-    return {
-      'id': sentMessage.id,
-      'threadId': sentMessage.threadId,
-      'status': 'sent',
-      'to': to,
-      'subject': subject,
-      'sentAt': DateTime.now().toIso8601String(),
-      'message': 'Email sent successfully to $to'
-    };
-  }
-
-  Future<Map<String, dynamic>> _searchMessages(Map<String, dynamic> args) async {
-    return await _listMessages(args);
-  }
-
-  Future<Map<String, dynamic>> _getUnreadCount(Map<String, dynamic> args) async {
-    final response = await _gmailApi!.users.messages.list('me', q: 'is:unread');
-    
-    return {
-      'unreadCount': response.resultSizeEstimate ?? 0,
-      'messages': response.messages?.map((m) => m.id).toList() ?? []
-    };
-  }
-
-  Future<Map<String, dynamic>> _markAsRead(Map<String, dynamic> args) async {
-    final messageIds = args['messageIds'] as List<String>;
-    
-    final results = <Map<String, dynamic>>[];
-    
-    for (final messageId in messageIds) {
-      try {
-        final modifyRequest = gmail.ModifyMessageRequest();
-        modifyRequest.removeLabelIds = ['UNREAD'];
-        
-        await _gmailApi!.users.messages.modify(modifyRequest, 'me', messageId);
-        
-        results.add({
-          'messageId': messageId,
-          'status': 'marked_as_read'
-        });
-      } catch (e) {
-        results.add({
-          'messageId': messageId,
-          'status': 'failed',
-          'error': e.toString()
-        });
+      if (account == null) {
+        throw Exception('Google Sign-In was cancelled by user');
       }
-    }
 
-    return {
-      'results': results,
-      'totalProcessed': messageIds.length
-    };
-  }
-
-  Future<Map<String, dynamic>> _getLabels(Map<String, dynamic> args) async {
-    final response = await _gmailApi!.users.labels.list('me');
-    
-    return {
-      'labels': response.labels?.map((label) => {
-        'id': label.id,
-        'name': label.name,
-        'type': label.type,
-        'messagesTotal': label.messagesTotal,
-        'messagesUnread': label.messagesUnread,
-        'threadsTotal': label.threadsTotal,
-        'threadsUnread': label.threadsUnread,
-      }).toList() ?? []
-    };
-  }
-
-  Future<Map<String, dynamic>> _getProfile(Map<String, dynamic> args) async {
-    final profile = await _gmailApi!.users.getProfile('me');
-    
-    return {
-      'emailAddress': profile.emailAddress,
-      'messagesTotal': profile.messagesTotal,
-      'threadsTotal': profile.threadsTotal,
-      'historyId': profile.historyId,
-    };
-  }
-
-  Future<void> authenticate(GmailTokens tokens) async {
-    try {
-      _tokens = tokens;
+      // Get authentication details
+      final GoogleSignInAuthentication auth = await account.authentication;
       
+      if (auth.accessToken == null) {
+        throw Exception('Failed to get access token from Google Sign-In');
+      }
+
       // Create authenticated HTTP client
-      final authClient = _AuthenticatedClient(tokens.accessToken);
+      final authClient = _GoogleAuthClient(auth.accessToken!);
       
       // Initialize Gmail API
       _gmailApi = gmail.GmailApi(authClient);
       
-      // Test the connection
-      await _gmailApi!.users.getProfile('me');
+      // Test the connection and get user profile
+      final profile = await _gmailApi!.users.getProfile('me');
+      _userEmail = profile.emailAddress ?? account.email;
+      _userName = account.displayName ?? _userEmail.split('@').first;
       
-      debugPrint('Gmail API authenticated successfully for ${tokens.userEmail}');
+      _isAuthenticated = true;
+      debugPrint('Gmail authenticated for: $_userEmail');
     } catch (e) {
-      _gmailApi = null;
-      _tokens = null;
+      _isAuthenticated = false;
       debugPrint('Gmail authentication failed: $e');
-      throw Exception('Failed to authenticate with Gmail: $e');
+      rethrow;
     }
   }
 
-  bool get isAuthenticated => _gmailApi != null && _tokens != null;
+  Future<void> signOut() async {
+    try {
+      if (_googleSignIn != null) {
+        await _googleSignIn!.signOut();
+      }
+      _gmailApi = null;
+      _googleSignIn = null;
+      _userEmail = '';
+      _userName = '';
+      _isAuthenticated = false;
+      debugPrint('Gmail signed out successfully');
+    } catch (e) {
+      debugPrint('Gmail sign out error: $e');
+    }
+  }
 
-  String get userEmail => _tokens?.userEmail ?? '';
-  String get userName => _tokens?.userName ?? '';
+  Future<List<McpTool>> getAvailableTools() async {
+    if (!_isAuthenticated) {
+      throw Exception('Gmail server not authenticated');
+    }
 
-  String base64UrlEncode(List<int> bytes) {
-    return base64Encode(bytes)
-        .replaceAll('+', '-')
-        .replaceAll('/', '_')
-        .replaceAll('=', '');
+    return [
+      McpTool(
+        name: 'search_emails',
+        description: 'Search for emails in Gmail using a query string',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'query': {
+              'type': 'string',
+              'description': 'Gmail search query (e.g., "from:john", "subject:meeting", "is:unread")'
+            },
+            'max_results': {
+              'type': 'integer',
+              'description': 'Maximum number of emails to return (default: 10, max: 50)',
+              'default': 10
+            }
+          },
+          'required': ['query']
+        },
+      ),
+      McpTool(
+        name: 'get_recent_emails',
+        description: 'Get recent emails from inbox',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'count': {
+              'type': 'integer',
+              'description': 'Number of recent emails to fetch (default: 10, max: 50)',
+              'default': 10
+            }
+          },
+        },
+      ),
+      McpTool(
+        name: 'get_unread_count',
+        description: 'Get the count of unread emails',
+        inputSchema: {
+          'type': 'object',
+          'properties': {},
+        },
+      ),
+      McpTool(
+        name: 'get_email_details',
+        description: 'Get detailed information about a specific email',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'message_id': {
+              'type': 'string',
+              'description': 'The Gmail message ID'
+            }
+          },
+          'required': ['message_id']
+        },
+      ),
+    ];
+  }
+
+  Future<Map<String, dynamic>> executeTool(String toolName, Map<String, dynamic> arguments) async {
+    if (!_isAuthenticated || _gmailApi == null) {
+      throw Exception('Gmail server not authenticated');
+    }
+
+    switch (toolName) {
+      case 'search_emails':
+        return await _searchEmails(arguments);
+      case 'get_recent_emails':
+        return await _getRecentEmails(arguments);
+      case 'get_unread_count':
+        return await _getUnreadCount(arguments);
+      case 'get_email_details':
+        return await _getEmailDetails(arguments);
+      default:
+        throw Exception('Unknown tool: $toolName');
+    }
+  }
+
+  Future<Map<String, dynamic>> _searchEmails(Map<String, dynamic> args) async {
+    final query = args['query'] as String;
+    final maxResults = (args['max_results'] as int?) ?? 10;
+    
+    try {
+      final response = await _gmailApi!.users.messages.list(
+        'me',
+        q: query,
+        maxResults: maxResults.clamp(1, 50),
+      );
+
+      final messages = response.messages ?? [];
+      final emailList = <Map<String, dynamic>>[];
+
+      // Get details for each message
+      for (final message in messages.take(maxResults)) {
+        try {
+          final details = await _gmailApi!.users.messages.get(
+            'me', 
+            message.id!,
+            format: 'metadata',
+            metadataHeaders: ['From', 'Subject', 'Date'],
+          );
+
+          final headers = details.payload?.headers ?? [];
+          final from = _getHeader(headers, 'from');
+          final subject = _getHeader(headers, 'subject');
+          final date = _getHeader(headers, 'date');
+
+          emailList.add({
+            'id': message.id,
+            'from': from,
+            'subject': subject,
+            'date': date,
+            'snippet': details.snippet ?? '',
+            'thread_id': details.threadId,
+          });
+        } catch (e) {
+          debugPrint('Error getting message details: $e');
+        }
+      }
+
+      return {
+        'emails': emailList,
+        'total_found': response.resultSizeEstimate ?? 0,
+        'query': query,
+      };
+    } catch (e) {
+      throw Exception('Failed to search emails: $e');
+    }
+  }
+
+  Future<Map<String, dynamic>> _getRecentEmails(Map<String, dynamic> args) async {
+    final count = (args['count'] as int?) ?? 10;
+    
+    try {
+      final response = await _gmailApi!.users.messages.list(
+        'me',
+        labelIds: ['INBOX'],
+        maxResults: count.clamp(1, 50),
+      );
+
+      final messages = response.messages ?? [];
+      final emailList = <Map<String, dynamic>>[];
+
+      for (final message in messages) {
+        try {
+          final details = await _gmailApi!.users.messages.get(
+            'me',
+            message.id!,
+            format: 'metadata',
+            metadataHeaders: ['From', 'Subject', 'Date'],
+          );
+
+          final headers = details.payload?.headers ?? [];
+          final from = _getHeader(headers, 'from');
+          final subject = _getHeader(headers, 'subject');
+          final date = _getHeader(headers, 'date');
+
+          emailList.add({
+            'id': message.id,
+            'from': from,
+            'subject': subject,
+            'date': date,
+            'snippet': details.snippet ?? '',
+            'is_unread': details.labelIds?.contains('UNREAD') ?? false,
+          });
+        } catch (e) {
+          debugPrint('Error getting message details: $e');
+        }
+      }
+
+      return {
+        'emails': emailList,
+        'count': emailList.length,
+      };
+    } catch (e) {
+      throw Exception('Failed to get recent emails: $e');
+    }
+  }
+
+  Future<Map<String, dynamic>> _getUnreadCount(Map<String, dynamic> args) async {
+    try {
+      final response = await _gmailApi!.users.labels.get('me', 'INBOX');
+      
+      return {
+        'unread_count': response.messagesUnread ?? 0,
+        'total_count': response.messagesTotal ?? 0,
+      };
+    } catch (e) {
+      throw Exception('Failed to get unread count: $e');
+    }
+  }
+
+  Future<Map<String, dynamic>> _getEmailDetails(Map<String, dynamic> args) async {
+    final messageId = args['message_id'] as String;
+    
+    try {
+      final message = await _gmailApi!.users.messages.get(
+        'me',
+        messageId,
+        format: 'full',
+      );
+
+      final headers = message.payload?.headers ?? [];
+      final from = _getHeader(headers, 'from');
+      final to = _getHeader(headers, 'to');
+      final subject = _getHeader(headers, 'subject');
+      final date = _getHeader(headers, 'date');
+
+      // Extract body text
+      String bodyText = '';
+      if (message.payload?.body?.data != null) {
+        bodyText = _decodeBase64(message.payload!.body!.data!);
+      } else if (message.payload?.parts != null) {
+        for (final part in message.payload!.parts!) {
+          if (part.mimeType == 'text/plain' && part.body?.data != null) {
+            bodyText = _decodeBase64(part.body!.data!);
+            break;
+          }
+        }
+      }
+
+      return {
+        'id': message.id,
+        'thread_id': message.threadId,
+        'from': from,
+        'to': to,
+        'subject': subject,
+        'date': date,
+        'snippet': message.snippet ?? '',
+        'body': bodyText,
+        'labels': message.labelIds ?? [],
+      };
+    } catch (e) {
+      throw Exception('Failed to get email details: $e');
+    }
+  }
+
+  String _getHeader(List<gmail.MessagePartHeader> headers, String name) {
+    return headers.firstWhere(
+      (h) => h.name?.toLowerCase() == name.toLowerCase(),
+      orElse: () => gmail.MessagePartHeader()..value = name == 'subject' ? 'No Subject' : 'Unknown',
+    ).value ?? (name == 'subject' ? 'No Subject' : 'Unknown');
+  }
+
+  String _decodeBase64(String encoded) {
+    try {
+      // Gmail uses URL-safe base64 encoding
+      final normalized = encoded.replaceAll('-', '+').replaceAll('_', '/');
+      final bytes = base64Decode(normalized);
+      return utf8.decode(bytes);
+    } catch (e) {
+      debugPrint('Failed to decode base64: $e');
+      return 'Failed to decode email content';
+    }
   }
 }
 
-// Custom HTTP client for authenticated requests
-class _AuthenticatedClient extends http.BaseClient {
-  final String accessToken;
+// Custom HTTP client that adds Authorization header
+class _GoogleAuthClient extends http.BaseClient {
+  final String _accessToken;
   final http.Client _inner = http.Client();
 
-  _AuthenticatedClient(this.accessToken);
+  _GoogleAuthClient(this._accessToken);
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
-    request.headers['Authorization'] = 'Bearer $accessToken';
+    request.headers['Authorization'] = 'Bearer $_accessToken';
     return _inner.send(request);
   }
 

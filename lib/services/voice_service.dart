@@ -26,7 +26,6 @@ class VoiceService extends ChangeNotifier {
   
   // VAD configuration
   static const Duration _silenceThreshold = Duration(seconds: 2);
-  static const double _confidenceThreshold = 0.7;
 
   VoiceState get state => _state;
   String get lastWords => _lastWords;

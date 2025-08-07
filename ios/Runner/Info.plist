@@ -49,5 +49,24 @@
 	<string>This app needs access to microphone for voice commands and speech recognition.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>This app needs access to speech recognition to process voice commands.</string>
+	
+	<!-- Custom URL Scheme for Slack OAuth -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>slack-oauth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>krishnavoice</string>
+			</array>
+		</dict>
+	</array>
+	
+	<!-- Query schemes for checking if Slack app is installed -->
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>slack</string>
+	</array>
 </dict>
 </plist>

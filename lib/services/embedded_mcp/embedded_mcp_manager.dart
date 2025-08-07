@@ -21,35 +21,33 @@ class EmbeddedMcpManager {
   // Initialize with stored tokens if available
   Future<void> initializeWithStoredTokens() async {
     try {
-      // Try to load stored Gmail tokens
-      final gmailTokens = await _oauthService.getStoredGmailTokens();
-      if (gmailTokens != null) {
-        try {
-          await _gmailServer.authenticate(gmailTokens);
-          _serverStatus['Gmail'] = true;
-          debugPrint('Gmail restored from stored tokens');
-        } catch (e) {
-          debugPrint('Stored Gmail tokens invalid, need re-authentication: $e');
-          // Try to refresh token
-          final refreshedTokens = await _oauthService.refreshGmailToken();
-          if (refreshedTokens != null) {
-            await _gmailServer.authenticate(refreshedTokens);
-            _serverStatus['Gmail'] = true;
-            debugPrint('Gmail tokens refreshed successfully');
+      // Don't try to restore Gmail automatically to avoid unwanted login prompts
+      // Gmail will authenticate when user explicitly clicks "Connect Gmail"
+      _serverStatus['Gmail'] = false;
+      debugPrint('Gmail authentication will be done manually by user');
+
+      // Try to restore Slack tokens
+      try {
+        if (kIsWeb) {
+          // For web, use OAuth service stored tokens
+          final slackTokens = await _oauthService.getStoredSlackTokens();
+          if (slackTokens != null) {
+            await _slackServer.authenticateWithTokens(slackTokens);
+            _serverStatus['Slack'] = true;
+            debugPrint('Slack restored from web stored tokens');
+          }
+        } else {
+          // For mobile, use mobile auth stored tokens
+          final slackTokens = await _slackServer.getStoredTokens();
+          if (slackTokens != null) {
+            await _slackServer.authenticateWithTokens(slackTokens);
+            _serverStatus['Slack'] = true;
+            debugPrint('Slack restored from mobile stored tokens');
           }
         }
-      }
-
-      // Try to load stored Slack tokens
-      final slackTokens = await _oauthService.getStoredSlackTokens();
-      if (slackTokens != null) {
-        try {
-          await _slackServer.authenticate(slackTokens);
-          _serverStatus['Slack'] = true;
-          debugPrint('Slack restored from stored tokens');
-        } catch (e) {
-          debugPrint('Stored Slack tokens invalid, need re-authentication: $e');
-        }
+      } catch (e) {
+        debugPrint('Slack token restoration failed: $e');
+        _serverStatus['Slack'] = false;
       }
     } catch (e) {
       debugPrint('Error initializing with stored tokens: $e');
@@ -58,8 +56,7 @@ class EmbeddedMcpManager {
 
   Future<void> authenticateGmail() async {
     try {
-      final tokens = await _oauthService.authenticateGmail();
-      await _gmailServer.authenticate(tokens);
+      await _gmailServer.authenticate();
       _serverStatus['Gmail'] = true;
       debugPrint('Gmail MCP server authenticated successfully');
     } catch (e) {
@@ -71,8 +68,14 @@ class EmbeddedMcpManager {
 
   Future<void> authenticateSlack() async {
     try {
-      final tokens = await _oauthService.authenticateSlack();
-      await _slackServer.authenticate(tokens);
+      if (kIsWeb) {
+        // Use web OAuth flow for web
+        final tokens = await _oauthService.authenticateSlack();
+        await _slackServer.authenticateWithTokens(tokens);
+      } else {
+        // Use mobile-optimized flow for mobile
+        await _slackServer.authenticate();
+      }
       _serverStatus['Slack'] = true;
       debugPrint('Slack MCP server authenticated successfully');
     } catch (e) {
@@ -84,14 +87,19 @@ class EmbeddedMcpManager {
 
   Future<void> completeSlackAuth(String authorizationCode) async {
     try {
-      // Get the stored state
-      const storage = FlutterSecureStorage();
-      final state = await storage.read(key: 'slack_state') ?? '';
-      
-      final tokens = await _oauthService.authenticateSlackWithCode(authorizationCode, state);
-      await _slackServer.authenticate(tokens);
-      _serverStatus['Slack'] = true;
-      debugPrint('Slack authentication completed with authorization code');
+      if (kIsWeb) {
+        // For web, use the authorization code flow
+        const storage = FlutterSecureStorage();
+        final state = await storage.read(key: 'slack_state') ?? '';
+        
+        final tokens = await _oauthService.authenticateSlackWithCode(authorizationCode, state);
+        await _slackServer.authenticateWithTokens(tokens);
+        _serverStatus['Slack'] = true;
+        debugPrint('Slack authentication completed with authorization code');
+      } else {
+        // For mobile, this shouldn't be called as we use deep linking
+        throw Exception('Manual code entry not supported on mobile. Please use the mobile OAuth flow.');
+      }
     } catch (e) {
       _serverStatus['Slack'] = false;
       debugPrint('Slack authentication completion failed: $e');
@@ -184,11 +192,15 @@ class EmbeddedMcpManager {
   Future<void> disconnectServer(String serverName) async {
     switch (serverName.toLowerCase()) {
       case 'gmail':
-        await _oauthService.signOutGmail();
+        await _gmailServer.signOut();
         _serverStatus['Gmail'] = false;
         break;
       case 'slack':
-        await _oauthService.signOutSlack();
+        if (kIsWeb) {
+          await _oauthService.signOutSlack();
+        } else {
+          await _slackServer.signOut();
+        }
         _serverStatus['Slack'] = false;
         break;
     }
@@ -196,8 +208,12 @@ class EmbeddedMcpManager {
   }
 
   Future<void> disconnectAll() async {
-    await _oauthService.signOutGmail();
-    await _oauthService.signOutSlack();
+    await _gmailServer.signOut();
+    if (kIsWeb) {
+      await _oauthService.signOutSlack();
+    } else {
+      await _slackServer.signOut();
+    }
     _serverStatus['Gmail'] = false;
     _serverStatus['Slack'] = false;
   }

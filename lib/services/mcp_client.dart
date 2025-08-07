@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/mcp_models.dart';
 
@@ -9,7 +8,6 @@ class McpClient {
   final Map<String, Completer<McpResponse>> _pendingRequests = {};
   final StreamController<McpResponse> _notificationController = StreamController.broadcast();
   
-  String? _serverUrl;
   bool _isConnected = false;
   
   Stream<McpResponse> get notifications => _notificationController.stream;
@@ -17,7 +15,6 @@ class McpClient {
 
   Future<void> connect(String serverUrl) async {
     try {
-      _serverUrl = serverUrl;
       _channel = WebSocketChannel.connect(Uri.parse(serverUrl));
       
       _channel!.stream.listen(

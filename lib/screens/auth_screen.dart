@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import '../providers/app_provider.dart';
 
@@ -386,14 +387,18 @@ class _AuthScreenState extends State<AuthScreen> {
         _isAuthenticatingSlack = false;
       });
       
-      if (e.toString().contains('copy the authorization code')) {
-        // Show dialog for manual code entry
+      // Only show manual code dialog for web
+      if (kIsWeb && e.toString().contains('copy the authorization code')) {
         _showSlackCodeDialog();
       } else {
         setState(() {
-          _errorMessage = e.toString().contains('credentials not configured') 
-              ? 'Slack OAuth requires app configuration. Please set up your Slack app credentials in the .env file.'
-              : 'Failed to connect Slack: ${e.toString()}';
+          if (e.toString().contains('Slack app is not installed')) {
+            _errorMessage = 'Please install the Slack mobile app to authenticate with Slack.';
+          } else if (e.toString().contains('credentials not configured')) {
+            _errorMessage = 'Slack OAuth requires app configuration. Please set up your Slack app credentials in the .env file.';
+          } else {
+            _errorMessage = 'Failed to connect Slack: ${e.toString()}';
+          }
         });
       }
     }
